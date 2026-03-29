@@ -1,0 +1,163 @@
+#!/usr/bin/env python3
+"""System tray app to toggle an HDMI display output on/off.
+
+Useful when an HDMI auto-switch prioritizes the PC over another device
+(e.g. Apple TV). Disabling the output makes the switch fall back to the
+other device.
+
+Requires: gnome-monitor-config, GTK 3, AppIndicator3
+"""
+
+import json
+import os
+import subprocess
+import signal
+import sys
+
+import gi
+
+gi.require_version("Gtk", "3.0")
+gi.require_version("AppIndicator3", "0.1")
+from gi.repository import Gtk, AppIndicator3
+
+CONFIG_PATH = os.path.expanduser("~/.config/toggle-tv/config.json")
+EXAMPLE_CONFIG = {
+    "tv_connector": "HDMI-1",
+    "monitors": [
+        {
+            "connector": "DP-1",
+            "mode": "3840x2160@240.000",
+            "scale": 1.66667,
+            "x": 0,
+            "y": 0,
+            "primary": True,
+        },
+        {
+            "connector": "DP-2",
+            "mode": "3840x2160@59.997",
+            "scale": 1.66667,
+            "x": 2304,
+            "y": 0,
+            "primary": False,
+        },
+    ],
+    "tv": {
+        "connector": "HDMI-1",
+        "mode": "3840x2160@119.880",
+        "scale": 1.66667,
+        "x": 4608,
+        "y": 0,
+    },
+}
+
+
+def load_config():
+    if not os.path.exists(CONFIG_PATH):
+        os.makedirs(os.path.dirname(CONFIG_PATH), exist_ok=True)
+        with open(CONFIG_PATH, "w") as f:
+            json.dump(EXAMPLE_CONFIG, f, indent=2)
+        print(f"Created example config at {CONFIG_PATH}", file=sys.stderr)
+        print("Edit it to match your monitor layout, then restart.", file=sys.stderr)
+        sys.exit(1)
+    with open(CONFIG_PATH) as f:
+        return json.load(f)
+
+
+def is_tv_on(tv_connector):
+    try:
+        out = subprocess.check_output(
+            ["gnome-monitor-config", "list"], text=True, stderr=subprocess.DEVNULL
+        )
+        return f"Monitor [ {tv_connector} ] ON" in out
+    except subprocess.CalledProcessError:
+        return False
+
+
+def build_monitor_args(monitor):
+    args = ["-L", "-M", monitor["connector"], "-m", monitor["mode"]]
+    args += ["-s", str(monitor["scale"])]
+    args += ["-x", str(monitor["x"]), "-y", str(monitor["y"])]
+    if monitor.get("primary"):
+        args.append("-p")
+    return args
+
+
+def set_monitors(config, include_tv):
+    cmd = ["gnome-monitor-config", "set"]
+    for mon in config["monitors"]:
+        cmd += build_monitor_args(mon)
+    if include_tv:
+        cmd += build_monitor_args(config["tv"])
+    subprocess.run(cmd, check=True)
+
+
+class TvToggleApp:
+    ICON_ON = "video-display-symbolic"
+    ICON_OFF = "video-display-disabled-symbolic"
+    ICON_ON_ALT = "video-display"
+    ICON_OFF_ALT = "display-brightness-symbolic"
+
+    def __init__(self, config):
+        self.config = config
+        self.tv_on = is_tv_on(config["tv_connector"])
+
+        self.indicator = AppIndicator3.Indicator.new(
+            "toggle-tv",
+            self._get_icon(),
+            AppIndicator3.IndicatorCategory.HARDWARE,
+        )
+        self.indicator.set_status(AppIndicator3.IndicatorStatus.ACTIVE)
+        self.indicator.set_title("TV Toggle")
+
+        self._build_menu()
+
+    def _get_icon(self):
+        theme = Gtk.IconTheme.get_default()
+        if self.tv_on:
+            return self.ICON_ON if theme.has_icon(self.ICON_ON) else self.ICON_ON_ALT
+        return self.ICON_OFF if theme.has_icon(self.ICON_OFF) else self.ICON_OFF_ALT
+
+    def _build_menu(self):
+        menu = Gtk.Menu()
+
+        self.toggle_item = Gtk.MenuItem()
+        self._update_toggle_label()
+        self.toggle_item.connect("activate", self._on_toggle)
+        menu.append(self.toggle_item)
+
+        menu.append(Gtk.SeparatorMenuItem())
+
+        quit_item = Gtk.MenuItem(label="Quit")
+        quit_item.connect("activate", self._on_quit)
+        menu.append(quit_item)
+
+        menu.show_all()
+        self.indicator.set_menu(menu)
+
+    def _update_toggle_label(self):
+        self.toggle_item.set_label("Turn TV Off" if self.tv_on else "Turn TV On")
+
+    def _on_toggle(self, _widget):
+        target = not self.tv_on
+        try:
+            set_monitors(self.config, include_tv=target)
+            self.tv_on = target
+        except subprocess.CalledProcessError:
+            self.tv_on = is_tv_on(self.config["tv_connector"])
+
+        self.indicator.set_icon_full(self._get_icon(), "TV Toggle")
+        self._update_toggle_label()
+
+    def _on_quit(self, _widget):
+        Gtk.main_quit()
+
+
+def main():
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+    config = load_config()
+    TvToggleApp(config)
+    Gtk.main()
+
+
+if __name__ == "__main__":
+    main()
